@@ -1,98 +1,152 @@
 class_name SudokuLogic
 extends RefCounted
 
-# Состояние доски: 0 = пусто
-var _board: Array[Array] = []
-# Правильное решение
-var _solution: Array[Array] = []
-# Изначальные цифры (нельзя менять)
-var _initial: Array[Array] = []
+# --- Сигналы ---
+signal cell_changed(row: int, col: int, value: int)
+signal conflicts_changed(cells: Array[Vector2i])
+signal game_won()
+
+# --- Константы ---
+const SIZE: int = 9
+const BLOCK: int = 3
+
+# --- Приватные переменные ---
+var _board: Array[Array] = []      # текущее состояние, 0 = пусто
+var _solution: Array[Array] = []   # правильное решение
+var _initial: Array[Array] = []    # изначальные цифры (нельзя менять)
+var _was_won: bool = false         # чтобы game_won эмитился один раз
 
 
-# Загрузка уровня из распарсенного JSON
-func load_level(data: Dictionary) -> void:
+# --- Публичные методы ---
+
+func load_level(puzzle: Array, solution: Array) -> bool:
+	if not _is_valid_grid(puzzle) or not _is_valid_grid(solution):
+		push_error("SudokuLogic.load_level: неверный размер (ожидается 9×9)")
+		return false
+
 	_board.clear()
 	_solution.clear()
 	_initial.clear()
 
-	var puzzle_raw: Array = data["puzzle"]
-	var solution_raw: Array = data["solution"]
-
-	for row_idx in range(9):
+	for r in range(SIZE):
 		var board_row: Array[int] = []
 		var solution_row: Array[int] = []
 		var initial_row: Array[int] = []
-		for col_idx in range(9):
-			var value: int = int(puzzle_raw[row_idx][col_idx])
-			board_row.append(value)
-			solution_row.append(int(solution_raw[row_idx][col_idx]))
-			initial_row.append(value)
+		for c in range(SIZE):
+			var v: int = int(puzzle[r][c])
+			board_row.append(v)
+			solution_row.append(int(solution[r][c]))
+			initial_row.append(v)
 		_board.append(board_row)
 		_solution.append(solution_row)
 		_initial.append(initial_row)
 
-
-# Получить значение клетки
-func get_value(row: int, col: int) -> int:
-	return _board[row][col]
-
-
-# Является ли клетка изначальной (неизменяемой)
-func is_initial(row: int, col: int) -> bool:
-	return _initial[row][col] != 0
-
-
-# Попытаться поставить цифру.
-# value == 0 — очистка клетки.
-# Возвращает true, если ход валиден (нет конфликта).
-func try_place(row: int, col: int, value: int) -> bool:
-	if _initial[row][col] != 0:
-		return false
-
-	if value == 0:
-		_board[row][col] = 0
-		return true
-
-	if _has_conflict(row, col, value):
-		_board[row][col] = value  # всё равно ставим, чтобы показать конфликт
-		return false
-
-	_board[row][col] = value
+	_was_won = false
 	return true
 
 
-# Есть ли конфликт при установке value в (row, col)
+func get_value(row: int, col: int) -> int:
+	if not _in_bounds(row, col):
+		return 0
+	return _board[row][col]
+
+
+func is_initial(row: int, col: int) -> bool:
+	if not _in_bounds(row, col):
+		return false
+	return _initial[row][col] != 0
+
+
+func try_place(row: int, col: int, value: int) -> bool:
+	if not _in_bounds(row, col):
+		return false
+	if _initial[row][col] != 0:
+		return false
+	if value < 0 or value > 9:
+		return false
+
+	_board[row][col] = value
+	cell_changed.emit(row, col, value)
+
+	if value == 0:
+		_was_won = false
+		_emit_conflicts()
+		return true
+
+	var conflict: bool = _has_conflict(row, col, value)
+	_emit_conflicts()
+
+	if not conflict and is_complete():
+		if not _was_won:
+			_was_won = true
+			game_won.emit()
+	else:
+		_was_won = false
+
+	return not conflict
+
+
+func has_conflict_at(row: int, col: int) -> bool:
+	if not _in_bounds(row, col):
+		return false
+	var v: int = _board[row][col]
+	if v == 0:
+		return false
+	return _has_conflict(row, col, v)
+
+
+func is_complete() -> bool:
+	for r in range(SIZE):
+		for c in range(SIZE):
+			if _board[r][c] != _solution[r][c]:
+				return false
+	return true
+
+
+func reset() -> void:
+	for r in range(SIZE):
+		for c in range(SIZE):
+			_board[r][c] = _initial[r][c]
+	_was_won = false
+	_emit_conflicts()
+
+
+# --- Приватные методы ---
+
 func _has_conflict(row: int, col: int, value: int) -> bool:
-	# Проверка строки
-	for c in range(9):
+	for c in range(SIZE):
 		if c != col and _board[row][c] == value:
 			return true
-	# Проверка столбца
-	for r in range(9):
+	for r in range(SIZE):
 		if r != row and _board[r][col] == value:
 			return true
-	# Проверка блока 3x3
-	var block_row: int = (row / 3) * 3
-	var block_col: int = (col / 3) * 3
-	for r in range(block_row, block_row + 3):
-		for c in range(block_col, block_col + 3):
+	# В GDScript 4 int / int даёт int (целочисленное деление), поэтому корректно.
+	var block_row: int = (row / BLOCK) * BLOCK
+	var block_col: int = (col / BLOCK) * BLOCK
+	for r in range(block_row, block_row + BLOCK):
+		for c in range(block_col, block_col + BLOCK):
 			if (r != row or c != col) and _board[r][c] == value:
 				return true
 	return false
 
 
-# Есть ли конфликт в конкретной клетке (для подсветки)
-func has_conflict_at(row: int, col: int) -> bool:
-	var value: int = _board[row][col]
-	if value == 0:
+func _emit_conflicts() -> void:
+	var cells: Array[Vector2i] = []
+	for r in range(SIZE):
+		for c in range(SIZE):
+			if has_conflict_at(r, c):
+				cells.append(Vector2i(r, c))
+	conflicts_changed.emit(cells)
+
+
+func _is_valid_grid(grid: Array) -> bool:
+	if grid.size() != SIZE:
 		return false
-	return _has_conflict(row, col, value)
-
-
-# Проверка победы: все клетки совпадают с решением
-func is_complete() -> bool:
-	for r in range(9):
-		for c in range(9):
-			if _board[r][c] != _solution[r][c]:
-				return false
+	for row in grid:
+		if not (row is Array) or row.size() != SIZE:
+			return false
 	return true
+
+
+func _in_bounds(row: int, col: int) -> bool:
+	return row >= 0 and row < SIZE and col >= 0 and col < SIZE
